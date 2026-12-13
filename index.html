@@ -8,10 +8,39 @@
     <link rel="stylesheet" href="TemplateData/style.css">
     <script id="nagano-webaudio-unlock">
       (function() {
+        var isIpadDevice = /iPad/i.test(navigator.userAgent) ||
+          (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+        if (isIpadDevice && !document.querySelector('meta[name="viewport"]')) {
+          var initVp = document.createElement('meta');
+          initVp.id = 'nagano-ipad-fs-viewport';
+          initVp.name = 'viewport';
+          initVp.content = 'width=device-width, initial-scale=1.0, viewport-fit=cover';
+          document.head.appendChild(initVp);
+        }
+
         var trackedContexts = [];
         var warmedContexts = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
-        var htmlAudioUnlocked = false;
+        var hookedContexts = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+        var htmlAudioPlaying = false;
         var silentAudioEl = null;
+
+        function registerContext(ctx) {
+          if (!ctx) return;
+          if (trackedContexts.indexOf(ctx) === -1) {
+            trackedContexts.push(ctx);
+          }
+          if (hookedContexts && !hookedContexts.has(ctx) && typeof ctx.addEventListener === 'function') {
+            hookedContexts.add(ctx);
+            ctx.addEventListener('statechange', function() {
+              if (!document.hidden && (ctx.state === 'suspended' || ctx.state === 'interrupted')) {
+                try {
+                  var p = ctx.resume();
+                  if (p && typeof p.catch === 'function') p.catch(function() {});
+                } catch (_) {}
+              }
+            });
+          }
+        }
 
         var OrigAC = window.AudioContext || window.webkitAudioContext;
         if (OrigAC && !OrigAC.__naganoWrapped) {
@@ -19,7 +48,7 @@
             var WrappedAC = class extends OrigAC {
               constructor() {
                 super(...arguments);
-                trackedContexts.push(this);
+                registerContext(this);
               }
             };
             WrappedAC.__naganoWrapped = true;
@@ -29,7 +58,7 @@
         }
 
         function buildSilentWavUrl() {
-          var samples = 320;
+          var samples = 8000;
           var buf = new Uint8Array(44 + samples);
           var str = function(off, s) { for (var i = 0; i < s.length; i++) buf[off + i] = s.charCodeAt(i); };
           var u32 = function(off, v) { buf[off] = v & 255; buf[off+1] = (v >> 8) & 255; buf[off+2] = (v >> 16) & 255; buf[off+3] = (v >> 24) & 255; };
@@ -42,6 +71,21 @@
           return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
         }
 
+        function warmContextWithSilentBuffer(ctx) {
+          if (!ctx || ctx.state === 'closed') return;
+          if (warmedContexts && warmedContexts.has(ctx) && ctx.state === 'running') return;
+          try {
+            var b = ctx.createBuffer(1, 1, 22050);
+            var src = ctx.createBufferSource();
+            src.buffer = b;
+            src.connect(ctx.destination);
+            src.start(0);
+            if (warmedContexts && ctx.state === 'running') {
+              warmedContexts.add(ctx);
+            }
+          } catch (_) {}
+        }
+
         function unlockAndResumeAudio(isTrustedEndGesture) {
           try {
             if (navigator.audioSession && navigator.audioSession.type !== 'playback') {
@@ -49,18 +93,23 @@
             }
           } catch (_) {}
 
-          if (isTrustedEndGesture && !htmlAudioUnlocked) {
+          if (isTrustedEndGesture) {
             try {
               if (!silentAudioEl) {
                 silentAudioEl = new Audio(buildSilentWavUrl());
+                silentAudioEl.loop = true;
+                silentAudioEl.preload = 'auto';
                 silentAudioEl.setAttribute('playsinline', 'true');
+                silentAudioEl.setAttribute('webkit-playsinline', 'true');
                 silentAudioEl.volume = 0.01;
               }
-              var p = silentAudioEl.play();
-              if (p && typeof p.then === 'function') {
-                p.then(function() { htmlAudioUnlocked = true; }).catch(function() {});
-              } else {
-                htmlAudioUnlocked = true;
+              if (silentAudioEl.paused || !htmlAudioPlaying) {
+                var p = silentAudioEl.play();
+                if (p && typeof p.then === 'function') {
+                  p.then(function() { htmlAudioPlaying = true; }).catch(function() { htmlAudioPlaying = false; });
+                } else {
+                  htmlAudioPlaying = true;
+                }
               }
             } catch (_) {}
           }
@@ -68,19 +117,17 @@
           for (var i = 0; i < trackedContexts.length; i++) {
             var ctx = trackedContexts[i];
             if (!ctx || ctx.state === 'closed') continue;
+            registerContext(ctx);
             try {
               if (ctx.state !== 'running') {
                 var r = ctx.resume();
-                if (r && typeof r.catch === 'function') r.catch(function() {});
+                if (r && typeof r.then === 'function') {
+                  (function(targetCtx) {
+                    r.then(function() { warmContextWithSilentBuffer(targetCtx); }).catch(function() {});
+                  })(ctx);
+                }
               }
-              if (warmedContexts && !warmedContexts.has(ctx)) {
-                var b = ctx.createBuffer(1, 1, 22050);
-                var src = ctx.createBufferSource();
-                src.buffer = b;
-                src.connect(ctx.destination);
-                src.start(0);
-                if (ctx.state === 'running') warmedContexts.add(ctx);
-              }
+              warmContextWithSilentBuffer(ctx);
             } catch (_) {}
           }
         }
@@ -92,7 +139,14 @@
           window.addEventListener(ev, function() { unlockAndResumeAudio(true); }, { capture: true, passive: true });
         });
         document.addEventListener('visibilitychange', function() {
-          if (!document.hidden) unlockAndResumeAudio(false);
+          if (document.hidden) {
+            if (silentAudioEl && !silentAudioEl.paused) {
+              try { silentAudioEl.pause(); } catch (_) {}
+              htmlAudioPlaying = false;
+            }
+          } else {
+            unlockAndResumeAudio(false);
+          }
         });
       })();
     </script>
@@ -208,11 +262,11 @@
       }
 
       var buildUrl = "Build";
-      var loaderUrl = buildUrl + "/Test2Commentary-20261109-131751-748.loader.js";
+      var loaderUrl = buildUrl + "/Test2Commentary-20261214-005438-774.loader.js";
       var config = {
-        dataUrl: buildUrl + "/Test2Commentary-20261109-131751-748.data.unityweb",
-        frameworkUrl: buildUrl + "/Test2Commentary-20261109-131751-748.framework.js.unityweb",
-        codeUrl: buildUrl + "/Test2Commentary-20261109-131751-748.wasm.unityweb",
+        dataUrl: buildUrl + "/Test2Commentary-20261214-005438-774.data.unityweb",
+        frameworkUrl: buildUrl + "/Test2Commentary-20261214-005438-774.framework.js.unityweb",
+        codeUrl: buildUrl + "/Test2Commentary-20261214-005438-774.wasm.unityweb",
         streamingAssetsUrl: "StreamingAssets",
         companyName: "DefaultCompany",
         productName: "Nagano",
@@ -269,11 +323,44 @@
           exitFsBtn.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h5V4M20 9h-5V4M4 15h5v5M20 15h-5v5"/></svg>';
           document.body.appendChild(exitFsBtn);
 
-          function syncIpadFullscreenSize() {
-            if (!ipadFullscreenActive) return;
+          function getIpadViewportPixels() {
             var vv = window.visualViewport;
-            var vw = Math.round((vv && Math.abs((vv.scale || 1) - 1) < 0.05 ? vv.width : 0) || window.innerWidth || 960);
-            var vh = Math.round((vv && Math.abs((vv.scale || 1) - 1) < 0.05 ? vv.height : 0) || window.innerHeight || 600);
+            if (vv && vv.width > 0 && vv.height > 0) {
+              var s = (vv.scale && isFinite(vv.scale) && vv.scale > 0.1) ? vv.scale : 1;
+              return [Math.round(vv.width * s), Math.round(vv.height * s)];
+            }
+            var docEl = document.documentElement;
+            var cw = docEl ? docEl.clientWidth : 0;
+            var ch = docEl ? docEl.clientHeight : 0;
+            return [
+              Math.round(cw || window.innerWidth || 960),
+              Math.round(ch || window.innerHeight || 600)
+            ];
+          }
+
+          function syncIpadWindowedSize() {
+            if (!isIpadBrowser || ipadFullscreenActive) return;
+            var vpSize = getIpadViewportPixels();
+            var availW = Math.max(320, vpSize[0] - 12);
+            var availH = Math.max(240, vpSize[1] - 46);
+            if (availW >= 960 && availH >= 600) {
+              canvas.style.width = '960px';
+              canvas.style.height = '600px';
+            } else {
+              var fitScale = Math.min(availW / 960, availH / 600, 1);
+              canvas.style.width = Math.max(300, Math.round(960 * fitScale)) + 'px';
+              canvas.style.height = Math.max(220, Math.round(600 * fitScale)) + 'px';
+            }
+          }
+
+          function syncIpadFullscreenSize() {
+            if (!ipadFullscreenActive) {
+              syncIpadWindowedSize();
+              return;
+            }
+            var vpSize = getIpadViewportPixels();
+            var vw = vpSize[0];
+            var vh = vpSize[1];
             window.scrollTo(0, 0);
             container.style.width = vw + 'px';
             container.style.height = vh + 'px';
@@ -284,14 +371,14 @@
           function enterIpadInBrowserFullscreen() {
             if (ipadFullscreenActive) return;
             ipadFullscreenActive = true;
-            var vp = document.getElementById('nagano-ipad-fs-viewport');
+            var vp = document.getElementById('nagano-ipad-fs-viewport') || document.querySelector('meta[name="viewport"]');
             if (!vp) {
               vp = document.createElement('meta');
               vp.id = 'nagano-ipad-fs-viewport';
               vp.name = 'viewport';
-              vp.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover';
               document.head.appendChild(vp);
             }
+            vp.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover';
             document.documentElement.classList.add('nagano-ipad-fullscreen');
             document.body.classList.add('nagano-ipad-fullscreen');
             syncIpadFullscreenSize();
@@ -305,14 +392,13 @@
             ipadFullscreenActive = false;
             document.documentElement.classList.remove('nagano-ipad-fullscreen');
             document.body.classList.remove('nagano-ipad-fullscreen');
-            var vp = document.getElementById('nagano-ipad-fs-viewport');
-            if (vp && vp.parentNode) {
-              vp.parentNode.removeChild(vp);
+            var vp = document.getElementById('nagano-ipad-fs-viewport') || document.querySelector('meta[name="viewport"]');
+            if (vp) {
+              vp.content = 'width=device-width, initial-scale=1.0, viewport-fit=cover';
             }
             container.style.width = '';
             container.style.height = '';
-            canvas.style.width = '960px';
-            canvas.style.height = '600px';
+            syncIpadWindowedSize();
           }
 
           exitFsBtn.addEventListener('click', function(e) {
@@ -351,9 +437,10 @@
                 exitIpadInBrowserFullscreen();
               }
             });
+            syncIpadWindowedSize();
           }
 
-          fullscreenButton.onclick = () => {
+            fullscreenButton.onclick = () => {
             if (isIpadBrowser) {
               enterIpadInBrowserFullscreen();
             } else {
